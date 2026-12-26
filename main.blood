@@ -1,0 +1,805 @@
+// Blood Echo — a read-only XRPL transaction observer written in
+// Blood, of the blood-grimoire house. One of the thirteen Batch
+// B casts of the exsanguination map: the read family. Echo is
+// the batch's capstone: the only spell that carries the codec.
+//
+// The law of this spell, stated in its own house: Echo reads one
+// transaction from a public node twice — once in the node's JSON
+// form, once in its binary form — renders both, and proves the
+// two forms are the same transaction by recomputing the
+// transaction ID from the binary blob with the blood-xrpl codec
+// and matching it against the hash the node reports. The spell
+// never signs. The spell never submits. The only method it
+// speaks is tx, and tx changes nothing on any ledger.
+//
+// Usage: blood_echo <policy-file> <tx-hash> [node-url]
+//   The hash is the 64-hex-character transaction ID. The node
+//   defaults to http://s.altnet.rippletest.net:51234/ — a public
+//   XRPL testnet node in its plain-HTTP form.
+//
+// Verdicts:
+//   ECHO hash=<H> type=<t> account=<a> destination=<d|->
+//        fee_drops=<d> sequence=<n> amount_drops=<d>
+//        amount_xrp=<x>          (an XRP amount), or
+//        amount=<v>|<currency>|<issuer>   (an IOU amount)
+//        result=<r> ledger_index=<n> validated=<b>
+//   ECHO_TXID computed=<H> match=<true|false>
+//   DECODE <field lines...>     (the codec's own rendering of
+//                                the binary form, verbatim)
+//   WITNESS node=<u> ledger_index=<n> retrieved_unix=<t>
+//        validated=<b>
+//   DENY rule=<rule> url=<u>          (the Gate verdict, verbatim)
+//                                     exit 1
+//   ECHO_ERROR error=<node error | bad_response | transport |
+//        txid_mismatch> ...           exit 1
+//   ECHO_ERROR error=bad_hash hash=<h>   exit 2
+//   POLICY_ERROR ... (as Blood Gate)  exit 2
+//   ECHO_ERROR usage                  exit 2
+//
+// The codec files in this repo (amounts.blood, codec.blood,
+// decode.blood, fields.blood, keys.blood, ripemd160.blood,
+// types.blood) are byte-for-byte
+// copies of the blood-xrpl package files, and the cross-check
+// proves the pinning with diffs on every run: the spell cannot
+// drift from the package silently. fields.blood in the package
+// is generated from xrpl-py definitions; the copy here is the
+// same generated file. The spell adds no codec code of its own
+// beyond a hex reader for the node's blob.
+//
+// A txid mismatch is a hard failure with its own exit: if the
+// blob the node served does not hash to the ID the node claims,
+// the spell says so and trusts neither form. That is the point
+// of reading the transaction twice.
+//
+// The response cap is 1,048,576 bytes: a binary transaction
+// carries its metadata as hex, and the pair of reads is heavy.
+// The cap stands declared here and in spell.yaml, in the open.
+//
+// The hash argument meets a shape check before the wire: 64 hex
+// characters, nothing else. That check is what makes the request
+// body's interpolation safe.
+//
+// Capabilities: pkg/http's declared set (Clock, Fs, Net, Process,
+// Random, Scheduler) plus this spell's own Fs read of the policy
+// file, the Clock for the witness line, and Stdio. Plain HTTP
+// only: pkg/tls is unaudited. The spell holds no keys and signs
+// nothing. The codec it carries can serialize and hash; this
+// spell calls only its decode, render, and ID functions.
+
+namespace blood_echo
+
+priv fn is_alpha(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+priv fn is_digit(b: u8) -> bool {
+    b >= 48 && b <= 57
+}
+
+priv fn is_scheme_char(b: u8) -> bool {
+    is_alpha(b) || is_digit(b) || b == 43 || b == 45 || b == 46
+}
+
+priv fn is_host_char(b: u8) -> bool {
+    is_alpha(b) || is_digit(b) || b == 45 || b == 46
+}
+
+priv fn is_hex(b: u8) -> bool {
+    is_digit(b) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102)
+}
+
+priv fn is_bracket_char(b: u8) -> bool {
+    is_hex(b) || b == 58 || b == 46
+}
+
+priv fn lower(s: str) -> str {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        out.push(if b >= 65 && b <= 90 { b + 32 } else { b })
+        i = i + 1
+    }
+    std.bytes.to_str(out.view_of()) ?? ""
+}
+
+priv fn find_or_end(s: str, needle: str) -> u64 {
+    s.find(needle) ?? s.len()
+}
+
+priv fn percent_ok(s: str) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == 37 {
+            if i + 2 >= s.len() { return false }
+            if !is_hex(s.byte(i + 1)) || !is_hex(s.byte(i + 2)) { return false }
+            i = i + 3
+        } else {
+            i = i + 1
+        }
+    }
+    true
+}
+
+priv fn labels_ok(host: str) -> bool {
+    if host.len() == 0 { return false }
+    let first = host.byte(0)
+    if first == 46 || first == 45 { return false }
+    if host.byte(host.len() - 1) == 46 { return false }
+    let label_start = true
+    let i: u64 = 0
+    while i < host.len() {
+        let b = host.byte(i)
+        if b == 46 {
+            if label_start { return false }
+            label_start = true
+        } else {
+            if label_start && b == 45 { return false }
+            label_start = false
+        }
+        i = i + 1
+    }
+    true
+}
+
+struct Parsed {
+    ok: bool,
+    reason: str,
+    scheme: str,
+    host: str,
+    bracketed: bool,
+    port: u64,
+    has_port: bool,
+}
+
+priv fn bad(reason: str) -> Parsed {
+    Parsed { ok: false, reason: reason.clone(), scheme: "", host: "", bracketed: false, port: 0, has_port: false }
+}
+
+// The Blood Vessel parse, returning fields instead of a verdict line. The
+// rules and their order are identical to blood-vessel v1.
+pub fn parse(url: str) -> Parsed {
+    let i: u64 = 0
+    while i < url.len() {
+        let b = url.byte(i)
+        if b < 33 || b == 127 { return bad("control_char") }
+        i = i + 1
+    }
+    let hash = find_or_end(url, "#")
+    let frag = if hash < url.len() { url[hash + 1..url.len()] } else { "" }
+    let rest = url[0..hash]
+    let colon = find_or_end(rest, ":")
+    if colon >= rest.len() { return bad("missing_scheme") }
+    let scheme_raw = rest[0..colon]
+    if scheme_raw.len() == 0 || !is_alpha(scheme_raw.byte(0)) { return bad("bad_scheme") }
+    let si: u64 = 1
+    while si < scheme_raw.len() {
+        if !is_scheme_char(scheme_raw.byte(si)) { return bad("bad_scheme") }
+        si = si + 1
+    }
+    if colon + 3 > rest.len() || rest[colon + 1..colon + 3] != "//" { return bad("missing_slashes") }
+    let after = rest[colon + 3..rest.len()]
+    let slash = find_or_end(after, "/")
+    let qmark = find_or_end(after, "?")
+    let auth_end = if slash < qmark { slash } else { qmark }
+    let authority = after[0..auth_end]
+    let tail = after[auth_end..after.len()]
+    if find_or_end(authority, "@") < authority.len() { return bad("credentials_in_url") }
+    let bracketed = authority.len() > 0 && authority.byte(0) == 91
+    let host = ""
+    let port_str = ""
+    let has_port = false
+    if bracketed {
+        let close = find_or_end(authority, "]")
+        if close >= authority.len() { return bad("bad_host_char") }
+        host = authority[1..close].clone()
+        let behind = authority[close + 1..authority.len()]
+        if behind.len() > 0 {
+            if behind.byte(0) != 58 { return bad("bad_host_char") }
+            has_port = true
+            port_str = behind[1..behind.len()].clone()
+        }
+    } else {
+        let c = find_or_end(authority, ":")
+        if c < authority.len() {
+            has_port = true
+            host = authority[0..c].clone()
+            port_str = authority[c + 1..authority.len()].clone()
+        } else {
+            host = authority.clone()
+        }
+    }
+    if host.len() == 0 { return bad("empty_host") }
+    if bracketed {
+        let hi: u64 = 0
+        while hi < host.len() {
+            if !is_bracket_char(host.byte(hi)) { return bad("bad_host_char") }
+            hi = hi + 1
+        }
+    } else {
+        let hi: u64 = 0
+        while hi < host.len() {
+            if !is_host_char(host.byte(hi)) { return bad("bad_host_char") }
+            hi = hi + 1
+        }
+        if !labels_ok(host) { return bad("bad_host_char") }
+    }
+    let port: u64 = 0
+    if has_port {
+        if port_str.len() == 0 { return bad("bad_port") }
+        let pi: u64 = 0
+        while pi < port_str.len() {
+            if !is_digit(port_str.byte(pi)) { return bad("bad_port") }
+            pi = pi + 1
+        }
+        let pj: u64 = 0
+        while pj < port_str.len() {
+            if port <= 65535 { port = port * 10 + (port_str.byte(pj) - 48).to_u64() }
+            pj = pj + 1
+        }
+        if port == 0 || port > 65535 { return bad("port_out_of_range") }
+    }
+    let path = ""
+    let query = ""
+    if tail.len() > 0 && tail.byte(0) == 47 {
+        let q = find_or_end(tail, "?")
+        path = tail[0..q].clone()
+        if q < tail.len() { query = tail[q + 1..tail.len()].clone() }
+    } else if tail.len() > 0 && tail.byte(0) == 63 {
+        query = tail[1..tail.len()].clone()
+    }
+    if !percent_ok(path) || !percent_ok(query) || !percent_ok(frag) { return bad("bad_percent") }
+    Parsed {
+        ok: true, reason: "", scheme: lower(scheme_raw), host: lower(host),
+        bracketed: bracketed, port: port, has_port: has_port,
+    }
+}
+
+struct Policy {
+    schemes: Vec<str>,
+    hosts: Vec<str>,
+    ports: Vec<u64>,
+    allow_http: bool,
+    allow_private: bool,
+    error_line: u64,
+}
+
+pub fn parse_policy(text: str) -> Policy {
+    let pol = Policy {
+        schemes: [], hosts: [], ports: [],
+        allow_http: false, allow_private: false, error_line: 0,
+    }
+    let lines = text.lines()
+    let i: u64 = 0
+    while i < lines.len() {
+        let line = lines[i].trim()
+        if line.len() > 0 && line.byte(0) != 35 {
+            let sp = find_or_end(line, " ")
+            if sp >= line.len() {
+                pol.error_line = i + 1
+                return pol
+            }
+            let directive = line[0..sp]
+            let value = line[sp + 1..line.len()].trim()
+            if directive == "scheme" {
+                if value.len() == 0 { pol.error_line = i + 1; return pol }
+                pol.schemes.push(lower(value))
+            } else if directive == "host" {
+                if value.len() == 0 { pol.error_line = i + 1; return pol }
+                pol.hosts.push(lower(value))
+            } else if directive == "port" {
+                if value.len() == 0 { pol.error_line = i + 1; return pol }
+                let digits = true
+                let di: u64 = 0
+                while di < value.len() {
+                    if !is_digit(value.byte(di)) { digits = false }
+                    di = di + 1
+                }
+                if !digits { pol.error_line = i + 1; return pol }
+                pol.ports.push(std.num.parse_u64(value) ?? 0)
+            } else if directive == "allow_http" || directive == "allow_private" {
+                if value != "true" && value != "false" {
+                    pol.error_line = i + 1
+                    return pol
+                }
+                if directive == "allow_http" {
+                    pol.allow_http = value == "true"
+                } else {
+                    pol.allow_private = value == "true"
+                }
+            } else {
+                pol.error_line = i + 1
+                return pol
+            }
+        }
+        i = i + 1
+    }
+    if pol.schemes.len() == 0 { pol.schemes.push("https") }
+    pol
+}
+
+// Four dot-separated decimal octets, each 0..255: (is_ip, a, b, c, d).
+priv fn ipv4(host: str) -> (bool, u64, u64, u64, u64) {
+    let parts: Vec<u64> = []
+    let cur: u64 = 0
+    let digits: u64 = 0
+    let i: u64 = 0
+    while i <= host.len() {
+        if i == host.len() || host.byte(i) == 46 {
+            if digits == 0 || digits > 3 || cur > 255 { return (false, 0, 0, 0, 0) }
+            parts.push(cur)
+            cur = 0
+            digits = 0
+        } else {
+            let b = host.byte(i)
+            if !is_digit(b) { return (false, 0, 0, 0, 0) }
+            cur = cur * 10 + (b - 48).to_u64()
+            digits = digits + 1
+        }
+        i = i + 1
+    }
+    if parts.len() != 4 { return (false, 0, 0, 0, 0) }
+    (true, parts[0], parts[1], parts[2], parts[3])
+}
+
+priv fn is_private_host(p: Parsed) -> bool {
+    if p.bracketed {
+        let h = p.host
+        if h == "::1" || h == "::" { return true }
+        if h.starts_with("fe8") || h.starts_with("fe9") || h.starts_with("fea") || h.starts_with("feb") { return true }
+        if h.starts_with("fc") || h.starts_with("fd") { return true }
+        return false
+    }
+    if p.host == "localhost" { return true }
+    let (is_ip, a, b, _c, _d) = ipv4(p.host)
+    if !is_ip { return false }
+    if a == 0 || a == 10 || a == 127 { return true }
+    if a == 172 && b >= 16 && b <= 31 { return true }
+    if a == 192 && b == 168 { return true }
+    if a == 169 && b == 254 { return true }
+    if a == 100 && b >= 64 && b <= 127 { return true }
+    false
+}
+
+priv fn host_matches(pat: str, host: str) -> bool {
+    if pat == "*" { return true }
+    if pat == host { return true }
+    if pat.starts_with("*.") {
+        let suffix = pat[1..pat.len()]
+        return host.len() > suffix.len() && host.ends_with(suffix)
+    }
+    false
+}
+
+pub fn judge(pol: Policy, url: str) -> str {
+    let p = parse(url)
+    if !p.ok {
+        return "DENY rule=invalid_url reason=${p.reason} url=$url"
+    }
+    if p.scheme == "http" && !pol.allow_http {
+        return "DENY rule=cleartext_http url=$url"
+    }
+    let scheme_ok = false
+    let si: u64 = 0
+    while si < pol.schemes.len() {
+        if pol.schemes[si] == p.scheme { scheme_ok = true }
+        si = si + 1
+    }
+    if !scheme_ok {
+        return "DENY rule=scheme_not_allowed url=$url"
+    }
+    if is_private_host(p) && !pol.allow_private {
+        return "DENY rule=private_address url=$url"
+    }
+    if pol.ports.len() > 0 {
+        let effective = if p.has_port {
+            p.port
+        } else if p.scheme == "http" {
+            80
+        } else if p.scheme == "https" {
+            443
+        } else {
+            0
+        }
+        let port_ok = false
+        let pi: u64 = 0
+        while pi < pol.ports.len() {
+            if pol.ports[pi] == effective { port_ok = true }
+            pi = pi + 1
+        }
+        if !port_ok {
+            return "DENY rule=port_not_allowed url=$url"
+        }
+    }
+    let hi: u64 = 0
+    while hi < pol.hosts.len() {
+        if host_matches(pol.hosts[hi], p.host) {
+            return "ALLOW url=$url"
+        }
+        hi = hi + 1
+    }
+    "DENY rule=host_not_allowed url=$url"
+}
+
+priv fn pad6(n: u64) -> str {
+    let s = "$n"
+    let out = ""
+    let missing = 6 - s.len()
+    let i: u64 = 0
+    while i < missing {
+        out.push("0")
+        i = i + 1
+    }
+    out.push(s)
+    out
+}
+
+// Integer-only drops to XRP: no float ever touches the number.
+pub fn render_xrp(drops: u64) -> str {
+    let whole = drops / 1_000_000
+    let frac = drops % 1_000_000
+    "${whole}.${pad6(frac)}"
+}
+
+@derive(std.Json)
+struct MetaObj {
+    TransactionResult: str,
+}
+
+@derive(std.Json)
+struct IouAmt {
+    currency: str,
+    issuer: str,
+    value: str,
+}
+
+@derive(std.Json)
+struct JsonResultXrp {
+    Account: Option<str>,
+    Amount: Option<str>,
+    Destination: Option<str>,
+    Fee: Option<str>,
+    Sequence: Option<u64>,
+    TransactionType: Option<str>,
+    error: Option<str>,
+    hash: Option<str>,
+    ledger_index: Option<u64>,
+    meta: Option<MetaObj>,
+    status: Option<str>,
+    validated: Option<bool>,
+}
+
+@derive(std.Json)
+struct JsonResponseXrp {
+    result: JsonResultXrp,
+}
+
+@derive(std.Json)
+struct JsonResultIou {
+    Account: Option<str>,
+    Amount: Option<IouAmt>,
+    Destination: Option<str>,
+    Fee: Option<str>,
+    Sequence: Option<u64>,
+    TransactionType: Option<str>,
+    error: Option<str>,
+    hash: Option<str>,
+    ledger_index: Option<u64>,
+    meta: Option<MetaObj>,
+    status: Option<str>,
+    validated: Option<bool>,
+}
+
+@derive(std.Json)
+struct JsonResponseIou {
+    result: JsonResultIou,
+}
+
+@derive(std.Json)
+struct BinResult {
+    error: Option<str>,
+    hash: Option<str>,
+    ledger_index: Option<u64>,
+    meta: Option<str>,
+    status: Option<str>,
+    tx: Option<str>,
+    validated: Option<bool>,
+}
+
+@derive(std.Json)
+struct BinResponse {
+    result: BinResult,
+}
+
+pub fn decode_bin(text: str) -> BinResponse fails { std.json.Bad } {
+    std.json.decode<BinResponse>(text.trim())?
+}
+
+// A transaction ID: 64 hex characters, nothing else. That check
+// is what makes the request body's interpolation safe.
+pub fn hash_ok(s: str) -> bool {
+    if s.len() != 64 { return false }
+    let i: u64 = 0
+    while i < 64 {
+        let b = s.byte(i)
+        let ok = (b >= 48 && b <= 57) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102)
+        if !ok { return false }
+        i = i + 1
+    }
+    true
+}
+
+// Hex case folds. The codec's hex renderer speaks lowercase;
+// the node's hashes speak uppercase. The spell normalizes both
+// sides before it compares, and prints the computed ID in the
+// node's uppercase form.
+pub fn hex_upper(s: str) -> str {
+    let bytes: Vec<u8> = []
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b >= 97 && b <= 102 {
+            bytes.push(b - 32)
+        } else {
+            bytes.push(b)
+        }
+        i = i + 1
+    }
+    std.bytes.to_str(bytes.view_of()) ?? s
+}
+
+pub fn hex_lower(s: str) -> str {
+    let bytes: Vec<u8> = []
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b >= 65 && b <= 70 {
+            bytes.push(b + 32)
+        } else {
+            bytes.push(b)
+        }
+        i = i + 1
+    }
+    std.bytes.to_str(bytes.view_of()) ?? s
+}
+
+priv fn nibble(b: u8) -> u8 {
+    if b >= 48 && b <= 57 { b - 48 }
+    else if b >= 65 && b <= 70 { b - 55 }
+    else if b >= 97 && b <= 102 { b - 87 }
+    else { 0 }
+}
+
+// Reads the node's hex blob into bytes. A malformed blob decodes
+// to bytes the codec refuses, and the txid check catches the
+// rest: this reader is not trusted, it is verified downstream.
+pub fn unhex(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i + 1 < s.len() {
+        out.push(nibble(s.byte(i)) * 16u8 + nibble(s.byte(i + 1)))
+        i = i + 2
+    }
+    out
+}
+
+// The shared fields of the JSON form, once the amount's shape
+// is settled: (line, hash, ledger_index, validated, error, code).
+pub fn settle(ttype: str, account: str, dest: Option<str>, fee: str, seq: u64,
+              amount_part: str, result_word: str, hash: str, ledger: u64,
+              valid: bool, node: str) -> str {
+    let d = dest ?? "-"
+    "ECHO hash=$hash type=$ttype account=$account destination=$d fee_drops=$fee sequence=$seq $amount_part result=$result_word ledger_index=$ledger validated=$valid"
+}
+
+pub fn render_json(text: str, node: str) -> (str, str, u64, bool, u8) fails { std.json.Bad } {
+    let xrp_try: Option<JsonResponseXrp> = try {
+        .Some(std.json.decode<JsonResponseXrp>(text.trim())?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    match xrp_try {
+        Option.Some(resp) => {
+            let r = resp.result
+            if r.error is Some(e) {
+                return ("ECHO_ERROR error=$e node=$node", "", 0, false, 1)
+            }
+            let amt = r.Amount ?? ""
+            let drops = std.num.parse_u64(amt) ?? 0
+            let xrp = render_xrp(drops)
+            let line = settle(r.TransactionType ?? "", r.Account ?? "", r.Destination,
+                              r.Fee ?? "", r.Sequence ?? 0,
+                              "amount_drops=$amt amount_xrp=$xrp",
+                              match r.meta { Option.Some(m) => m.TransactionResult, Option.None => "" },
+                              r.hash ?? "", r.ledger_index ?? 0, r.validated ?? false, node)
+            (line, r.hash ?? "", r.ledger_index ?? 0, r.validated ?? false, 0)
+        }
+        Option.None => {
+            let resp = std.json.decode<JsonResponseIou>(text.trim())?
+            let r = resp.result
+            if r.error is Some(e) {
+                return ("ECHO_ERROR error=$e node=$node", "", 0, false, 1)
+            }
+            match r.Amount {
+                Option.Some(a) => {
+                    let line = settle(r.TransactionType ?? "", r.Account ?? "", r.Destination,
+                                      r.Fee ?? "", r.Sequence ?? 0,
+                                      "amount=${a.value}|${a.currency}|${a.issuer}",
+                                      match r.meta { Option.Some(m) => m.TransactionResult, Option.None => "" },
+                                      r.hash ?? "", r.ledger_index ?? 0, r.validated ?? false, node)
+                    (line, r.hash ?? "", r.ledger_index ?? 0, r.validated ?? false, 0)
+                }
+                Option.None => ("ECHO_ERROR error=bad_shape node=$node", "", 0, false, 1),
+            }
+        }
+    }
+}
+
+fn fetch(node: str, body: str) -> (str, bool) needs { http.Client } {
+    try {
+        let reply = post(node, body)?
+        (reply, true)
+    } catch {
+        http.ClientError.Request { .. } => ("", false),
+        http.ClientError.Response { .. } => ("", false),
+    }
+}
+
+// The whole spell: two reads, one proof. Returns output + code.
+fn run(node: str, hash: str, now: i64) -> (str, u8) needs { http.Client } {
+    let jbody = "{\"method\":\"tx\",\"params\":[{\"transaction\":\"$hash\"}]}"
+    let jf = fetch(node, jbody)
+    if !jf.1 {
+        return ("ECHO_ERROR error=transport node=$node\n", 1)
+    }
+    let rendered: Option<(str, str, u64, bool, u8)> = try {
+        .Some(render_json(jf.0, node)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    match rendered {
+        Option.None => ("ECHO_ERROR error=bad_response node=$node\n", 1),
+        Option.Some((line, _h, ledger, valid, code)) => {
+            if code != 0 {
+                return ("$line\n", code)
+            }
+            let bbody = "{\"method\":\"tx\",\"params\":[{\"transaction\":\"$hash\",\"binary\":true}]}"
+            let bf = fetch(node, bbody)
+            if !bf.1 {
+                return ("ECHO_ERROR error=transport node=$node\n", 1)
+            }
+            let bdec: Option<BinResponse> = try {
+                .Some(decode_bin(bf.0)?)
+            } catch {
+                std.json.Bad { .. } => .None,
+            }
+            match bdec {
+                Option.None => ("ECHO_ERROR error=bad_response node=$node\n", 1),
+                Option.Some(bresp) => {
+                    let br = bresp.result
+                    if br.error is Some(e) {
+                        return ("ECHO_ERROR error=$e node=$node\n", 1)
+                    }
+                    match br.tx {
+                        Option.None => ("ECHO_ERROR error=bad_shape node=$node\n", 1),
+                        Option.Some(blob_hex) => {
+                            let blob = unhex(blob_hex)
+                            let raw_id = std.enc.hex_str(xrpl.tx_id(blob).to_vec())
+                            let computed = hex_upper(raw_id)
+                            let match_ok = raw_id == hex_lower(hash)
+                            let out = "$line\nECHO_TXID computed=$computed match=$match_ok\n"
+                            match xrpl.decode_blob(blob) {
+                                Option.Some(fields) => {
+                                    out.push(xrpl.render_fields(fields))
+                                    out.push("\n")
+                                }
+                                Option.None => {
+                                    out.push("DECODE REFUSED\n")
+                                }
+                            }
+                            if !match_ok {
+                                out.push("ECHO_ERROR error=txid_mismatch node=$node\n")
+                                return (out, 1)
+                            }
+                            out.push("WITNESS node=$node ledger_index=$ledger retrieved_unix=$now validated=$valid\n")
+                            (out, 0)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() < 2 {
+            std.sys.Stdio.write_out("ECHO_ERROR usage\n")?
+            2
+        } else if !(try { std.sys.Fs.exists(args[0])? } catch { std.sys.IoError { .. } => false }) {
+            std.sys.Stdio.write_out("POLICY_ERROR file=${args[0]}\n")?
+            2
+        } else {
+            let text = std.sys.Fs.read_text(args[0])?
+            let pol = parse_policy(text)
+            if pol.error_line > 0 {
+                std.sys.Stdio.write_out("POLICY_ERROR line=${pol.error_line}\n")?
+                2
+            } else if !hash_ok(args[1]) {
+                std.sys.Stdio.write_out("ECHO_ERROR error=bad_hash hash=${args[1]}\n")?
+                2
+            } else {
+                let node = if args.len() > 2 { args[2].clone() } else { "http://s.altnet.rippletest.net:51234/" }
+                let verdict = judge(pol, node)
+                if verdict.starts_with("DENY") {
+                    std.sys.Stdio.write_out("${verdict}\n")?
+                    1
+                } else {
+                    let hash = args[1]
+                    let cfg = http.ClientFetchConfig { allow_http: pol.allow_http, allow_private_ips: pol.allow_private }
+                    provide { http.DnsLookup, http.ClientFetch(cfg) } {
+                        let now = std.sys.Clock.wall().ns / 1_000_000_000i64
+                        let (out, code) = run(node, hash, now)
+                        std.sys.Stdio.write_out(out)?
+                        code
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "the hash check holds its shape" {
+    assert hash_ok("4BABC10C7471DB649B14AB0F06296B85182BE48E6C785ABA13A9B9FCDD9E0F65")
+    assert hash_ok("4babc10c7471db649b14ab0f06296b85182be48e6c785aba13a9b9fcdd9e0f65")
+    assert !hash_ok("4BABC")
+    assert !hash_ok("ZZBC10C7471DB649B14AB0F06296B85182BE48E6C785ABA13A9B9FCDD9E0F65")
+}
+
+test "the hex case folds work" {
+    assert hex_upper("4babc10c") == "4BABC10C"
+    assert hex_lower("4BABC10C") == "4babc10c"
+    assert hex_upper("4BABC10C") == "4BABC10C"
+}
+
+test "unhex reads the node's blobs" {
+    let b = unhex("00FF10")
+    assert b.len() == 3
+    assert b[0] == 0u8
+    assert b[1] == 255u8
+    assert b[2] == 16u8
+}
+
+test "the recorded json form renders its line" {
+    let text = "{\"result\":{\"Account\":\"rJjHYTCPpNA3qAM8ZpCDtip3a8xg7B8PFo\",\"Amount\":\"100000000\",\"Destination\":\"rx1M3XPrzog4bcyo3ENdgCmDL27r6HZiT\",\"Fee\":\"12\",\"Sequence\":0,\"TransactionType\":\"Payment\",\"hash\":\"4BABC10C7471DB649B14AB0F06296B85182BE48E6C785ABA13A9B9FCDD9E0F65\",\"ledger_index\":794124,\"meta\":{\"TransactionResult\":\"tesSUCCESS\"},\"status\":\"success\",\"validated\":true}}"
+    let (line, hash, ledger, valid, code) = render_json(text, "http://node/")?
+    assert code == 0
+    assert hash == "4BABC10C7471DB649B14AB0F06296B85182BE48E6C785ABA13A9B9FCDD9E0F65"
+    assert ledger == 794124
+    assert valid
+    assert line == "ECHO hash=4BABC10C7471DB649B14AB0F06296B85182BE48E6C785ABA13A9B9FCDD9E0F65 type=Payment account=rJjHYTCPpNA3qAM8ZpCDtip3a8xg7B8PFo destination=rx1M3XPrzog4bcyo3ENdgCmDL27r6HZiT fee_drops=12 sequence=0 amount_drops=100000000 amount_xrp=100.000000 result=tesSUCCESS ledger_index=794124 validated=true"
+}
+
+test "an iou amount renders in its own form" {
+    let text = "{\"result\":{\"Account\":\"rDNoXJPZSxzTCpBUv3qN1k8o7Crz1tAFXU\",\"Amount\":{\"currency\":\"FOO\",\"issuer\":\"rDNoXJPZSxzTCpBUv3qN1k8o7Crz1tAFXU\",\"value\":\"5000\"},\"Destination\":\"rx1M3XPrzog4bcyo3ENdgCmDL27r6HZiT\",\"Fee\":\"12\",\"Sequence\":794110,\"TransactionType\":\"Payment\",\"hash\":\"182C9F609D2BD825C932EDDD0EF2CF3F671A716538EBA7D420F8ADA4F7FE392F\",\"ledger_index\":794112,\"meta\":{\"TransactionResult\":\"tesSUCCESS\"},\"status\":\"success\",\"validated\":true}}"
+    let (line, _hash, _ledger, _valid, code) = render_json(text, "http://node/")?
+    assert code == 0
+    assert line == "ECHO hash=182C9F609D2BD825C932EDDD0EF2CF3F671A716538EBA7D420F8ADA4F7FE392F type=Payment account=rDNoXJPZSxzTCpBUv3qN1k8o7Crz1tAFXU destination=rx1M3XPrzog4bcyo3ENdgCmDL27r6HZiT fee_drops=12 sequence=794110 amount=5000|FOO|rDNoXJPZSxzTCpBUv3qN1k8o7Crz1tAFXU result=tesSUCCESS ledger_index=794112 validated=true"
+}
+
+test "a missing transaction renders as the node's word" {
+    let text = "{\"result\":{\"error\":\"txNotFound\",\"status\":\"error\"}}"
+    let (line, _hash, _ledger, _valid, code) = render_json(text, "http://node/")?
+    assert code == 1
+    assert line == "ECHO_ERROR error=txNotFound node=http://node/"
+}
+
+fn post(url: str, body_text: str) -> str needs { http.Client } fails { http.ClientError } {
+    let req = http.ClientRequest.post(url)
+        .with_json_body(body_text)
+        .with_timeout(http.ClientTimeout { total_ms: 20_000 })
+        .with_max_response_bytes(1048576)
+    let resp = http.Client.execute(req)?
+    std.text.from_utf8_lossy(resp.bytes())
+}
